@@ -44,12 +44,12 @@ pip install -e .
 
 ### 2. Download Data
 
-Download the latest `data.db.zip` from [GitHub Releases](https://github.com/JIN-Z-pop/china-ets-mcp/releases), then:
+Download the latest `china_ets.db.zip` from [GitHub Releases](https://github.com/JIN-Z-pop/china-ets-mcp/releases), then:
 
 ```bash
 mkdir -p data
 # Extract china_ets.db into data/ directory
-unzip data.db.zip -d data/
+unzip china_ets.db.zip -d data/
 ```
 
 ### 3. View Dashboard (No MCP Required)

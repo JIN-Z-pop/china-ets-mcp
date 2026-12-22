@@ -402,6 +402,75 @@ def compute_ccer_series(ccer_rows, cea_dates_sorted):
     return {"daily_return_pct_abs_ccer": returns}, {"ccer_prev_missing": prev_missing}
 
 
+def ccer_expected(conn):
+    """現在のCCER系列から {date: (前日比%, gap_trading_days)} を作る。
+    式はcompute_ccer_seriesをそのまま使う(同じ計算の写しを増やさない)。"""
+    cea_dates_sorted = [
+        datetime.date.fromisoformat(r[0])
+        for r in conn.execute("SELECT date FROM cea_daily ORDER BY date").fetchall()
+    ]
+    ccer_rows = conn.execute(
+        "SELECT date, avg_price, fetched_at FROM ccer_daily WHERE avg_price > 0 ORDER BY date"
+    ).fetchall()
+    series, _skips = compute_ccer_series(ccer_rows, cea_dates_sorted)
+    return {d: (ret, gtd) for d, ret, gtd, _fa in series["daily_return_pct_abs_ccer"]}
+
+
+def ccer_consistency(conn, expected):
+    """保存済みのCCER行を現在の系列と照合して数える(読むだけ・書き換えない)。
+    食い違った行は再実行で直るとは限らない: logの値は書き直らない(非日次になった行の注記と
+    発火の印は日次の実行で付く)。metricsは取得時刻が新しい時だけ書き直る。
+
+    食い違いの定義:
+      log     : metric_value(小数4桁)が系列と違う、または非日次の注記の有無が現在のgap
+                (1を超えるか否か)と合わない。
+      metrics : metric_value(小数6桁)が違う、またはgapの区分(1を超えるか否か)が違う。
+                gapの数値だけの違い(0と1)は判定を変えないので数えない。
+    系列に無い日はlogとmetricsを別々に数える。
+    非対象: 系列に在るのに表に行が無い日は数えない。
+    """
+    res = {"log_rows": 0, "log_mismatch": 0, "log_absent": 0,
+           "metrics_rows": 0, "metrics_mismatch": 0, "metrics_absent": 0}
+    for d, value, notes in conn.execute(
+        "SELECT date, metric_value, notes FROM price_anomaly_log WHERE market='CCER'"
+    ).fetchall():
+        if d not in expected:
+            res["log_absent"] += 1
+            continue
+        ret_pct, gtd = expected[d]
+        res["log_rows"] += 1
+        if round(ret_pct, 4) != round(value, 4) or ("非日次" in (notes or "")) != (gtd > 1):
+            res["log_mismatch"] += 1
+    for d, value, stored_gtd in conn.execute(
+        "SELECT date, metric_value, gap_trading_days FROM price_anomaly_metrics "
+        "WHERE market='CCER' AND metric_name='daily_return_pct_abs_ccer'"
+    ).fetchall():
+        if d not in expected:
+            res["metrics_absent"] += 1
+            continue
+        ret_pct, gtd = expected[d]
+        res["metrics_rows"] += 1
+        if round(ret_pct, 6) != round(value, 6) or (stored_gtd > 1) != (gtd > 1):
+            res["metrics_mismatch"] += 1
+    return res
+
+
+def print_ccer_consistency(conn):
+    """保存済みのCCERの行が現在の系列と合っているかを1行で表示する。
+
+    分母の2行は保存済みの行から数える(発火数と同じ源)。系列との食い違いはこの行だけが出す。
+    """
+    chk = ccer_consistency(conn, ccer_expected(conn))
+    # logに行があるのに1行も照合できない場合は log_absent に含まれる(行は照合か不在のどちらか)
+    flagged = any(chk[k] for k in
+                  ("log_mismatch", "log_absent", "metrics_mismatch", "metrics_absent"))
+    tail = " → 要確認（再実行で直るとは限らない）" if flagged else ""
+    print(f"  [CCER 整合] 現在の系列と食い違う既存行: log={chk['log_mismatch']}行 / "
+          f"metrics={chk['metrics_mismatch']}行 (照合 log {chk['log_rows']}行・"
+          f"metrics {chk['metrics_rows']}行／系列に無い日 log {chk['log_absent']}行・"
+          f"metrics {chk['metrics_absent']}行／gap は区分で照合){tail}")
+
+
 def compute_composite_series(series_map):
     """CEA 4軸の同日発火数(axes_fired_count)の系列を作る。
 
@@ -557,6 +626,8 @@ def main():
         rate = fired / judged * 100 if judged else 0.0
         print(f"  [{market} 分母] {total_rows}行中 判定対象={judged}・対象外(非日次)={excluded}・"
               f"発火={fired}件({rate:.1f}%=判定分母基準)")
+
+    print_ccer_consistency(conn)
 
     cur = conn.execute(
         "SELECT market, date, metric_value, threshold FROM price_anomaly_log WHERE triggered=1 ORDER BY date DESC LIMIT 15"
